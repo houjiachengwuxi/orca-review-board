@@ -178,11 +178,38 @@ export function normalizeNeedsYouItem(raw: unknown, fallbackBotName: string): Bo
       .filter((question): question is BotDecisionQuestion => question !== null)
   } else if (rawQuestion && typeof rawQuestion === 'object') {
     const qObj = rawQuestion as Record<string, unknown>
-    context = trimmedText(qObj.context) || trimmedText(obj.context)
-    const rawQuestions = Array.isArray(qObj.questions) ? qObj.questions : []
-    questions = rawQuestions
-      .map((question, index) => normalizeBotDecisionQuestion(question, index))
-      .filter((question): question is BotDecisionQuestion => question !== null)
+    context = trimmedText(qObj.context) || trimmedText(qObj.gist) || trimmedText(obj.context)
+    const rawDecisions = Array.isArray(qObj.decisions) ? qObj.decisions : []
+    if (rawDecisions.length > 0) {
+      questions = rawDecisions
+        .map((rawDecision): BotDecisionQuestion | null => {
+          if (!rawDecision || typeof rawDecision !== 'object') return null
+          const decision = rawDecision as Record<string, unknown>
+          const prompt =
+            trimmedText(decision.question) || trimmedText(decision.prompt) || trimmedText(decision.title)
+          if (!prompt) return null
+          const recommendedIndex =
+            typeof decision.recommended === 'number' && Number.isInteger(decision.recommended)
+              ? decision.recommended
+              : undefined
+          const rawOptions = Array.isArray(decision.replies)
+            ? decision.replies
+            : Array.isArray(decision.options)
+              ? decision.options
+              : []
+          const options = rawOptions
+            .map((option, optionIndex) => normalizeBotDecisionOption(option, optionIndex, recommendedIndex))
+            .filter((option): option is BotDecisionOption => option !== null)
+          const multi = decision.multi === true || decision.multiSelect === true
+          return { prompt, options, ...(multi ? { multi: true } : {}) }
+        })
+        .filter((question): question is BotDecisionQuestion => question !== null)
+    } else {
+      const rawQuestions = Array.isArray(qObj.questions) ? qObj.questions : []
+      questions = rawQuestions
+        .map((question, index) => normalizeBotDecisionQuestion(question, index))
+        .filter((question): question is BotDecisionQuestion => question !== null)
+    }
     if (questions.length === 0) {
       const single = normalizeBotDecisionQuestion(qObj, 0)
       if (single) questions = [single]

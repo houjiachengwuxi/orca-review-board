@@ -30,7 +30,7 @@ Orca Bot 用 bot item 跟踪需要业主处理的事项。Bot 在回合结束时
 ## Assumptions
 
 - 目标 Orca 运行时提供 `orca bot list --json` 与 `orca bot item list --bot <name> --status needs-you --json`；返回结构为 `result.bots[].name` 与 `result.items[]`（含 `uid`、`number`、`title`、`description`、`chat.id/title`、`question`、`updatedAt`）。若旧版本明确返回 Unknown command，则视为无事项而不是同步失败。
-- `needs_you` item 的 `question` 结构兼容 `{ context?, questions: [{ prompt, options: [{ label, detail? }], recommended?, multi? }] }`，并容错字符串/空 question/无选项。
+- `needs_you` item 的 `question` 结构兼容实际 CLI 返回的 `{ gist, decisions: [{ question, replies: [{ label, recommended }] }] }`，以及 `{ context?, questions: [{ prompt, options: [{ label, detail? }], recommended?, multi? }] }`，并容错纯文本/空 question/无选项。
 - 现有 15 秒轮询和 `agent.status.changed` 刷新足以发现 item 变化；不新增专门事件。
 - 卡片详情与面板展示为只读摘要；回答问题仍在 Bot 对话完成。
 - 无匹配会话的合成卡片仅在使用期间存在，不新增持久化字段；其 `workspace = botName`，`repo = "Bots"`，`agent = "bot"`。

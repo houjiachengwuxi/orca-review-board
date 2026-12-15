@@ -1777,5 +1777,53 @@ describe('review state machine', () => {
     assert.equal(stringOptions?.questions[0].options[1].recommended, true)
     assert.equal(stringOptions?.questions[0].options[0].recommended, undefined)
     assert.equal(normalizeNeedsYouItem({ title: '不是待你拍板', status: 'waiting' }, 'Bot'), null)
+
+    // Live `orca bot item list` shape: question.gist + question.decisions[].replies[] (not `questions/options`).
+    const liveShape = normalizeNeedsYouItem(
+      {
+        uid: 'live-1',
+        number: 19,
+        title: '现金流量表 ZK3.3 主附表不平：根因在 ZK4 附注未填（TD-0102 → 已派 TD-0105）',
+        status: 'needs_you',
+        chat: {
+          id: '198e8588-b51c-4eee-b18e-a0cbc1ee466d',
+          kind: 'chat',
+          title: 'Took over 江苏昇迪凡科技术有限公司2025年审'
+        },
+        question: {
+          eventId: 'e362',
+          text: 'TD-0112 收尾……\n\n现金流量表差 11.45M：两条重分桶路都断了——下一步怎么走？\n   - 按合同/预算用途人工判（再一轮）',
+          gist: 'TD-0112 收尾：D68 已改 242,019,346.58；差 ∓11,450,684.03。',
+          decisions: [
+            {
+              question: '现金流量表差 11.45M：两条重分桶路都断了——下一步怎么走？',
+              replies: [
+                { label: '按合同/预算用途人工判（再一轮）', recommended: false },
+                { label: '先挂起，写未解', recommended: false },
+                { label: '我来看交接再定', recommended: false }
+              ]
+            },
+            {
+              question: '是否同意推荐项？',
+              replies: [
+                { label: '同意', recommended: true },
+                { label: '不同意', recommended: false }
+              ]
+            }
+          ]
+        },
+        updatedAt: 1797296832229
+      },
+      '财务报表审计的负责人'
+    )
+    assert.equal(liveShape?.context, 'TD-0112 收尾：D68 已改 242,019,346.58；差 ∓11,450,684.03。')
+    assert.equal(liveShape?.questions.length, 2)
+    assert.equal(liveShape?.questions[0].prompt, '现金流量表差 11.45M：两条重分桶路都断了——下一步怎么走？')
+    assert.deepEqual(
+      liveShape?.questions[0].options.map((o) => o.label),
+      ['按合同/预算用途人工判（再一轮）', '先挂起，写未解', '我来看交接再定']
+    )
+    assert.equal(liveShape?.questions[1].options[0].recommended, true)
+    assert.equal(liveShape?.questions[1].options[1].recommended, undefined)
   })
 })
