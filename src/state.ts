@@ -2,7 +2,14 @@
 // working (进行中, including coordinators still waiting on live child workers/subagents)
 // -> review (待我审查, persistent intermediate state only after ALL background work finishes)
 // -> done (已完成, explicit manual sign-off).
-import type { LiveSession, RawAgentState, ReviewBucket, ReviewCard, WorkspaceOption } from './protocol'
+import type {
+  BotDecisionItem,
+  LiveSession,
+  RawAgentState,
+  ReviewBucket,
+  ReviewCard,
+  WorkspaceOption
+} from './protocol'
 
 export interface StoredSessionRecord {
   id: string
@@ -104,6 +111,107 @@ export function isWorkspaceHidden(workspaceName: string, hiddenWorkspaces: reado
   const target = workspaceName.trim().toLowerCase()
   if (!target) return false
   return hiddenWorkspaces.some((w) => w.trim().toLowerCase() === target)
+}
+
+function normalizeDecisionSessionKey(id: string | null | undefined): string {
+  return (id || '').replace(/^chat:/i, '').replace(/^orca_session_id:/i, '').trim().toLowerCase()
+}
+
+export function hasNeedsYouItems(session: Pick<LiveSession, 'needsYouItems'>): boolean {
+  return Boolean(session.needsYouItems && session.needsYouItems.length > 0)
+}
+
+function sortDecisionItems(items: readonly BotDecisionItem[]): BotDecisionItem[] {
+  return [...items].sort(
+    (a, b) => b.updatedAt - a.updatedAt || b.number - a.number || a.uid.localeCompare(b.uid)
+  )
+}
+
+/**
+ * Attaches `needs_you` Bot items to live sessions by chat id, merging multiple items of the same chat
+ * into one session. Items whose chat has no live session still produce a synthetic review session so
+ * the owner never misses a pending Bot decision. Sessions without a current item shed stale item data.
+ */
+export function mergeNeedsYouItems(
+  sessions: readonly LiveSession[],
+  items: readonly BotDecisionItem[]
+): LiveSession[] {
+  const grouped = new Map<string, { items: BotDecisionItem[] }>()
+  for (const item of items) {
+    const chatKey = normalizeDecisionSessionKey(item.chatId)
+    const key = chatKey || `bot-item:${normalizeDecisionSessionKey(item.botName)}#${item.number}:${item.uid}`
+    const group = grouped.get(key)
+    if (group) group.items.push(item)
+    else grouped.set(key, { items: [item] })
+  }
+
+  const matched = new Set<string>()
+  const merged: LiveSession[] = sessions.map((session) => {
+    const clean: LiveSession = { ...session }
+    delete clean.needsYouItems
+    const key = normalizeDecisionSessionKey(session.id)
+    const group = grouped.get(key)
+    if (!group) return clean
+    matched.add(key)
+    const sorted = sortDecisionItems(group.items)
+    return {
+      ...clean,
+      updatedAt: Math.max(session.updatedAt, ...sorted.map((item) => item.updatedAt)),
+      needsYouItems: sorted
+    }
+  })
+
+  for (const [key, group] of grouped) {
+    if (matched.has(key)) continue
+    const sorted = sortDecisionItems(group.items)
+    const first = sorted[0]
+    const id =
+      normalizeDecisionSessionKey(first.chatId) ||
+      `bot-item:${normalizeDecisionSessionKey(first.botName)}#${first.number}:${first.uid}`
+    merged.push({
+      id,
+      kind: 'chat',
+      agent: 'bot',
+      rawState: 'done',
+      worktreeId: '',
+      workspace: first.botName || 'Bot',
+      repo: 'Bots',
+      paneKey: '',
+      title: first.chatTitle?.trim() || first.botName || `Bot 事项 #${first.number}`,
+      lastAssistantMessage: '',
+      updatedAt: Math.max(0, ...group.items.map((item) => item.updatedAt)),
+      activeChildCount: 0,
+      hasLiveParent: false,
+      ...(first.botName ? { botName: first.botName } : {}),
+      needsYouItems: sorted
+    })
+  }
+  return merged
+}
+
+/** Readable markdown used by `card.detail` for a card carrying pending Bot decisions. */
+export function formatDecisionDetail(items: readonly BotDecisionItem[]): string {
+  return items
+    .map((item) => {
+      const lines: string[] = [`## ${item.botName} · 事项 #${item.number}`, '', `**${item.title}**`]
+      const context = item.context?.trim() || item.description?.trim()
+      if (context) lines.push('', context)
+      for (const question of item.questions) {
+        lines.push('', `**${question.prompt}**`)
+        question.options.forEach((option, index) => {
+          const detail = option.detail ? ` — ${option.detail}` : ''
+          lines.push(
+            `- ${String.fromCharCode(65 + index)}. ${option.label}${option.recommended ? '（推荐）' : ''}${detail}`
+          )
+        })
+        if (question.multi) lines.push('', '（可多选）')
+      }
+      if (item.questions.length === 0) {
+        lines.push('', '（该事项未附问题，请到 Bot 对话查看上下文。）')
+      }
+      return lines.join('\n')
+    })
+    .join('\n\n---\n\n')
 }
 
 function hasReplyTextChanged(
@@ -380,8 +488,9 @@ export function reconcileSessions(
     }
     let record: StoredSessionRecord
 
-    // Rule A: Blocked / waiting always needs human attention immediately (even on a subordinate/delegated session).
-    if (s.rawState === 'blocked' || s.rawState === 'waiting') {
+    // Rule A: Blocked / waiting / pending Bot `needs_you` item always needs human attention immediately
+    // (even on a subordinate/delegated session, a previously done record, or first-run seeding).
+    if (s.rawState === 'blocked' || s.rawState === 'waiting' || hasNeedsYouItems(s)) {
       const enteredReview = !old || old.bucket !== 'review'
       record = {
         id: s.id,
@@ -794,7 +903,9 @@ export function buildCards(
       : s.rawState === 'working' || activeChildCount > 0
         ? 'working'
         : 'review'
-    const needsDecision = s.rawState === 'blocked' || s.rawState === 'waiting'
+    const pendingDecisionItems = hasNeedsYouItems(s) && s.needsYouItems ? s.needsYouItems : undefined
+    const needsDecision =
+      s.rawState === 'blocked' || s.rawState === 'waiting' || Boolean(pendingDecisionItems)
     const waitingForChildren = bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren))
     const delegatedReviewerName =
       bucket === 'working' && !rec?.pendingHumanTurn ? s.delegatedReviewerName : undefined
@@ -805,6 +916,7 @@ export function buildCards(
       rawState: s.rawState,
       bucket,
       needsDecision,
+      ...(pendingDecisionItems ? { decisionItems: pendingDecisionItems } : {}),
       activeChildCount,
       waitingForChildren,
       ...(delegatedReviewerName ? { delegatedReviewerName } : {}),

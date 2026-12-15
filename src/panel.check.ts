@@ -118,6 +118,59 @@ export default defineCheck({
         })
     }
   },
+  bot_needs_you: {
+    requests: {
+      'board.get': () =>
+        makeSnapshot({
+          cards: [
+            {
+              id: 'bot-chat-1',
+              kind: 'chat',
+              agent: 'dsh',
+              rawState: 'done',
+              bucket: 'review',
+              needsDecision: true,
+              decisionItems: [
+                {
+                  uid: 'bi-1',
+                  botName: '财务报表审计的负责人',
+                  number: 19,
+                  title: '现金流量表差 2,967,879.58 已无出口',
+                  context: '现金流量表 TD-0105 一程收尾：D113 −41,257,952.76、B49/B50 ±2,967,879.58。',
+                  questions: [
+                    {
+                      prompt: '下一轮怎么走？',
+                      options: [
+                        { label: '继续追：下一轮换法从序时账重构经营现金流', recommended: true },
+                        { label: '先停：按未解记录，转做别的底稿' }
+                      ]
+                    }
+                  ],
+                  chatId: 'bot-chat-1',
+                  chatTitle: 'Took over 江苏昇迪凡科技术有限公司2025年审',
+                  updatedAt: now - 2 * 60 * 1000
+                }
+              ],
+              activeChildCount: 0,
+              waitingForChildren: false,
+              worktreeId: 'wt-bot',
+              workspace: '财务报表审计的负责人',
+              repo: 'Bots',
+              paneKey: 'p-bot',
+              title: '财务报表审计的负责人',
+              replyPreview: '等待业主决策。',
+              updatedAt: now - 2 * 60 * 1000,
+              reviewSinceAt: now - 2 * 60 * 1000,
+              completedAt: null
+            }
+          ],
+          workspaces: [
+            { name: '财务报表审计的负责人', repo: 'Bots', reviewCount: 1, workingCount: 0 }
+          ],
+          counts: { review: 1, working: 0, done: 0 }
+        })
+    }
+  },
   with_completed_enabled: {
     requests: {
       'board.get': () =>

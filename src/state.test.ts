@@ -1,11 +1,12 @@
 import { assert, describe, test } from 'orca/testing'
-import type { LiveSession } from './protocol'
+import type { BotDecisionItem, LiveSession } from './protocol'
 import {
   applyWorktreeHierarchy,
   extractSessionIdFromPaneKey,
   findChatElementInTree,
   findChatElementsInTree,
   formatSessionRef,
+  normalizeNeedsYouItem,
   parseDelegatedLaunchPrompt,
   parseInterAgentPrompt,
   shouldFallbackToNextClickCandidate,
@@ -17,6 +18,7 @@ import {
   emptyStore,
   markCardDone,
   markCardWorking,
+  mergeNeedsYouItems,
   parseHiddenWorkspaces,
   reconcileSessions,
   reopenCardToReview
@@ -35,6 +37,30 @@ function session(overrides: Partial<LiveSession> = {}): LiveSession {
     title: '登录鉴权中间件重构',
     lastAssistantMessage: '方案已写完，请审查。',
     updatedAt: 1000,
+    ...overrides
+  }
+}
+
+function botDecisionItem(overrides: Partial<BotDecisionItem> = {}): BotDecisionItem {
+  return {
+    uid: 'bi-1',
+    botName: '财务报表审计的负责人',
+    number: 19,
+    title: '现金流量表差 2,967,879.58 已无出口',
+    description: '现金流量表 TD-0105 一程收尾，剩 2,967,879.58 无出口。',
+    context: '现金流量表 TD-0105 一程收尾：D113 −41,257,952.76、B49/B50 ±2,967,879.58。',
+    questions: [
+      {
+        prompt: '下一轮怎么走？',
+        options: [
+          { label: '继续追：下一轮换法从序时账重构经营现金流', recommended: true },
+          { label: '先停：按未解记录，转做别的底稿' }
+        ]
+      }
+    ],
+    chatId: '198e8588-b51c-4eee-b18e-a0cbc1ee466d',
+    chatTitle: 'Took over 江苏昇迪凡科技术有限公司2025年审',
+    updatedAt: 5000,
     ...overrides
   }
 }
@@ -1583,5 +1609,173 @@ describe('review state machine', () => {
     assert.equal(swParsed?.fromStructWorkerHandle, 'structworker_80000001-aaaa-4aaa-8aaa-000000000003')
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
+  })
+
+  test('mergeNeedsYouItems attaches items by chat id, groups multiple items, and synthesizes unmatched chats', () => {
+    const s1 = session({
+      id: '198e8588-b51c-4eee-b18e-a0cbc1ee466d',
+      rawState: 'done',
+      botName: '财务报表审计的负责人'
+    })
+    const s2 = session({ id: 'ordinary', title: '普通对话' })
+    const item1 = botDecisionItem({
+      uid: 'i-1',
+      number: 19,
+      chatId: 'chat:198e8588-b51c-4eee-b18e-a0cbc1ee466d',
+      updatedAt: 5000
+    })
+    const item2 = botDecisionItem({
+      uid: 'i-2',
+      number: 25,
+      chatId: '198e8588-b51c-4eee-b18e-a0cbc1ee466d',
+      title: '第二个待拍板事项',
+      updatedAt: 7000
+    })
+    const orphan = botDecisionItem({
+      uid: 'i-3',
+      number: 21,
+      chatId: 'closed-chat-id',
+      chatTitle: '已关闭的 Bot 对话',
+      title: '已关闭会话的事项',
+      updatedAt: 6000
+    })
+    const merged = mergeNeedsYouItems([s1, s2], [item1, item2, orphan])
+    const matched = merged.filter((s) => s.id === '198e8588-b51c-4eee-b18e-a0cbc1ee466d')
+    assert.equal(matched.length, 1)
+    assert.deepEqual(
+      matched[0].needsYouItems?.map((i) => i.number),
+      [25, 19]
+    )
+    assert.equal(matched[0].updatedAt, 7000)
+    const synthetic = merged.find((s) => s.id === 'closed-chat-id')
+    assert.equal(synthetic?.botName, '财务报表审计的负责人')
+    assert.equal(synthetic?.workspace, '财务报表审计的负责人')
+    assert.equal(synthetic?.repo, 'Bots')
+    assert.equal(synthetic?.title, '已关闭的 Bot 对话')
+    assert.equal(synthetic?.needsYouItems?.length, 1)
+    assert.equal(merged.find((s) => s.id === 'ordinary')?.needsYouItems, undefined)
+
+    const cleared = mergeNeedsYouItems([s1, s2], [])
+    assert.equal(cleared.length, 2)
+    assert.equal(
+      cleared.find((s) => s.id === '198e8588-b51c-4eee-b18e-a0cbc1ee466d')?.needsYouItems,
+      undefined
+    )
+    const clearedMerged = mergeNeedsYouItems(merged, [])
+    assert.equal(clearedMerged.every((s) => s.needsYouItems === undefined), true)
+
+    const noChatA = botDecisionItem({ uid: 'no-chat-a', number: 1, chatId: '', updatedAt: 1 })
+    const noChatB = botDecisionItem({ uid: 'no-chat-b', number: 1, chatId: '', updatedAt: 2 })
+    const mergedNoChat = mergeNeedsYouItems([], [noChatA, noChatB])
+    assert.equal(mergedNoChat.length, 2)
+    assert.equal(new Set(mergedNoChat.map((s) => s.id)).size, 2)
+  })
+
+  test('needs_you items force done sessions into review, surface decisionItems, and override a stored done bucket', () => {
+    const base = session({
+      id: 'bot-chat-1',
+      rawState: 'done',
+      botName: '财务报表审计的负责人',
+      updatedAt: 4000,
+      lastAssistantMessage: '等待业主决策。'
+    })
+    const prev = reconcileSessions(emptyStore(), [base], { now: 4000, seedExistingDoneOnFirstRun: true })
+    assert.equal(prev.store.records['bot-chat-1'].bucket, 'done')
+
+    const withItem = { ...base, updatedAt: 5000, needsYouItems: [botDecisionItem({ chatId: 'bot-chat-1' })] }
+    const firstRun = reconcileSessions(emptyStore(), [withItem], { now: 5000, seedExistingDoneOnFirstRun: true })
+    assert.equal(firstRun.store.records['bot-chat-1'].bucket, 'review')
+
+    const res = reconcileSessions(prev.store, [withItem], { now: 5000, seedExistingDoneOnFirstRun: true })
+    assert.equal(res.store.records['bot-chat-1'].bucket, 'review')
+    assert.equal(res.newlyInReview.length, 1)
+
+    const { cards, counts } = buildCards(res.store, [withItem], [])
+    assert.equal(counts.review, 1)
+    assert.equal(cards[0].needsDecision, true)
+    assert.equal(cards[0].decisionItems?.[0].number, 19)
+  })
+
+  test('clearing a needs_you item removes decision state and resumes normal reconciliation', () => {
+    const withItem = session({
+      id: 'bot-chat-2',
+      rawState: 'done',
+      updatedAt: 5000,
+      lastAssistantMessage: '等待决定。',
+      needsYouItems: [botDecisionItem({ chatId: 'bot-chat-2' })]
+    })
+    const step1 = reconcileSessions(emptyStore(), [withItem], { now: 5000, seedExistingDoneOnFirstRun: false })
+    assert.equal(step1.store.records['bot-chat-2'].bucket, 'review')
+
+    const working = session({ id: 'bot-chat-2', rawState: 'working', updatedAt: 6000, lastAssistantMessage: '' })
+    const step2 = reconcileSessions(step1.store, [working], { now: 6000, seedExistingDoneOnFirstRun: true })
+    assert.equal(step2.store.records['bot-chat-2'].bucket, 'working')
+    const cards2 = buildCards(step2.store, [working], [])
+    assert.equal(cards2.cards[0].needsDecision, false)
+    assert.equal(cards2.cards[0].decisionItems, undefined)
+
+    // If the session is still done after the item clears, the existing review record stays in review without decisionItems.
+    const done = session({
+      id: 'bot-chat-2',
+      rawState: 'done',
+      updatedAt: 6500,
+      lastAssistantMessage: '等待决定。'
+    })
+    const step3 = reconcileSessions(step1.store, [done], { now: 6500, seedExistingDoneOnFirstRun: true })
+    const cards3 = buildCards(step3.store, [done], [])
+    assert.equal(cards3.cards[0].bucket, 'review')
+    assert.equal(cards3.cards[0].needsDecision, false)
+    assert.equal(cards3.cards[0].decisionItems, undefined)
+  })
+
+  test('normalizeNeedsYouItem parses question context, options, recommended index, and filters other statuses', () => {
+    const raw = {
+      uid: 'raw-1',
+      number: 19,
+      title: '现金流量表差 2,967,879.58 已无出口',
+      description: '现金流量表 TD-0105 一程收尾',
+      status: 'needs_you',
+      chat: { id: '198e8588-b51c-4eee-b18e-a0cbc1ee466d', title: 'Took over 江苏昇迪凡科技术有限公司2025年审' },
+      question: {
+        context: 'D113 −41,257,952.76、B49/B50 ±2,967,879.58。',
+        questions: [
+          {
+            prompt: '下一轮怎么走？',
+            recommended: 0,
+            options: [
+              { label: '继续追：下一轮换法从序时账重构经营现金流', detail: '换法' },
+              { label: '先停：按未解记录，转做别的底稿' }
+            ]
+          }
+        ]
+      },
+      updatedAt: 1797285170923
+    }
+    const normalized = normalizeNeedsYouItem(raw, '财务报表审计的负责人')
+    assert.equal(normalized?.botName, '财务报表审计的负责人')
+    assert.equal(normalized?.number, 19)
+    assert.equal(normalized?.chatId, '198e8588-b51c-4eee-b18e-a0cbc1ee466d')
+    assert.equal(normalized?.chatTitle, 'Took over 江苏昇迪凡科技术有限公司2025年审')
+    assert.equal(normalized?.context, 'D113 −41,257,952.76、B49/B50 ±2,967,879.58。')
+    assert.equal(normalized?.questions[0].prompt, '下一轮怎么走？')
+    assert.equal(normalized?.questions[0].options[0].recommended, true)
+    assert.equal(normalized?.questions[0].options[0].detail, '换法')
+    assert.equal(normalized?.questions[0].options[1].recommended, undefined)
+
+    const stringOptions = normalizeNeedsYouItem(
+      {
+        uid: 'raw-2',
+        number: 7,
+        title: '字符串选项',
+        status: 'needs_you',
+        chat: { id: 'chat-2' },
+        question: { questions: [{ prompt: '怎么选？', options: ['A', 'B'], recommended: 1 }] }
+      },
+      'Bot'
+    )
+    assert.equal(stringOptions?.questions[0].options[1].label, 'B')
+    assert.equal(stringOptions?.questions[0].options[1].recommended, true)
+    assert.equal(stringOptions?.questions[0].options[0].recommended, undefined)
+    assert.equal(normalizeNeedsYouItem({ title: '不是待你拍板', status: 'waiting' }, 'Bot'), null)
   })
 })

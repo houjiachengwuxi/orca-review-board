@@ -8,15 +8,19 @@ import type {
   ActionResult,
   BoardSettingsView,
   BoardSnapshot,
+  BotDecisionItem,
   LiveSession,
   WorkspaceScopeSetting
 } from './protocol'
 import { createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
 import {
   buildCards,
+  formatDecisionDetail,
+  hasNeedsYouItems,
   isWorkspaceHidden,
   markCardDone,
   markCardWorking,
+  mergeNeedsYouItems,
   normalizeStore,
   parseHiddenWorkspaces,
   reconcileSessions,
@@ -166,8 +170,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const fullSettings = await readSettings()
     focusedWorkspace = await readFocusedWorkspace()
     let fetchFailed = false
+    let fetchedSessions: LiveSession[] | null = null
     try {
-      liveSessions = await cli.listSessions()
+      fetchedSessions = await cli.listSessions()
       lastError = null
     } catch (err) {
       fetchFailed = true
@@ -183,6 +188,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       return snapshot
     }
 
+    let needsYouItems: BotDecisionItem[] = []
+    try {
+      const needsYouResult = await cli.listNeedsYouItems()
+      needsYouItems = needsYouResult.items
+      if (needsYouResult.errors.length > 0) {
+        lastError = `读取 Bot 待你拍板事项失败：${needsYouResult.errors.join('；')}`
+        orca.log(`listNeedsYouItems partial failure: ${lastError}`)
+      }
+    } catch (err) {
+      lastError = `读取 Bot 待你拍板事项失败：${(err as Error).message || '未知错误'}`
+      orca.log(`listNeedsYouItems failed: ${lastError}`)
+    }
+    liveSessions = mergeNeedsYouItems(fetchedSessions ?? [], needsYouItems)
+
     const now = Date.now()
     const { store: nextStore, newlyInReview } = reconcileSessions(prevStore, liveSessions, {
       now,
@@ -195,10 +214,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       const visibleNew = newlyInReview.filter((s) => !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces))
       if (visibleNew.length === 1) {
         const one = visibleNew[0]
+        const decision = one.needsYouItems?.[0]
         void orca.host
           .call('notifications.show', {
-            title: `待你审查：${one.title}`,
-            body: `工作区「${one.workspace}」已回复，等待你确认。`
+            title: decision ? `待你拍板：${decision.botName} #${decision.number}` : `待你审查：${one.title}`,
+            body: decision
+              ? decision.questions[0]?.prompt || decision.title
+              : `工作区「${one.workspace}」已回复，等待你确认。`
           })
           .catch(() => undefined)
       } else if (visibleNew.length > 1) {
@@ -263,8 +285,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (refreshedAt === 0) await refreshInternal(false)
       const session = liveSessions.find((s) => s.id === id)
       if (!session) return { ok: false, message: '该对话已关闭或不存在' }
-      if (session.rawState === 'blocked' || session.rawState === 'waiting') {
-        return { ok: false, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
+      if (session.rawState === 'blocked' || session.rawState === 'waiting' || hasNeedsYouItems(session)) {
+        return { ok: false, message: '该事项正在等你拍板处理，请先点「去处理」在 Bot 对话中回答或放行' }
       }
       const nextStore = markCardDone(await loadStore(), session, Date.now())
       await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
@@ -378,6 +400,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   orca.panels.handle('card.detail', async ({ id }) => {
+    if (refreshedAt === 0) await serial(() => refreshInternal(false))
+    const session = liveSessions.find((s) => s.id === id)
+    if (session && hasNeedsYouItems(session) && session.needsYouItems) {
+      return { ok: true, text: formatDecisionDetail(session.needsYouItems) }
+    }
     return cli.readLatestReply(id)
   })
 

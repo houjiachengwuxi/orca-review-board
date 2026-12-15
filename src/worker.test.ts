@@ -1,5 +1,5 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
-import type { LiveSession } from './protocol'
+import type { BotDecisionItem, LiveSession } from './protocol'
 import type { FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
 import * as workerModule from './worker'
 
@@ -7,7 +7,39 @@ afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
 })
 
-function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
+interface NeedsYouItemsRef {
+  items: BotDecisionItem[]
+  errors: string[]
+  throwError?: string
+}
+
+function makeBotDecisionItem(overrides: Partial<BotDecisionItem> = {}): BotDecisionItem {
+  return {
+    uid: 'bi-1',
+    botName: '财务报表审计的负责人',
+    number: 19,
+    title: '现金流量表差 2,967,879.58 已无出口',
+    context: '现金流量表 TD-0105 一程收尾：剩 2,967,879.58 无出口。',
+    questions: [
+      {
+        prompt: '下一轮怎么走？',
+        options: [
+          { label: '继续追：下一轮换法从序时账重构经营现金流', recommended: true },
+          { label: '先停：按未解记录，转做别的底稿' }
+        ]
+      }
+    ],
+    chatId: 'bot-chat-1',
+    chatTitle: 'Took over 江苏昇迪凡科技术有限公司2025年审',
+    updatedAt: 5000,
+    ...overrides
+  }
+}
+
+function makeMockCli(
+  sessionsRef: { list: LiveSession[] },
+  itemsRef: NeedsYouItemsRef = { items: [], errors: [] }
+): OrcaCliAdapter & {
   sentReplies: { id: string; text: string }[]
   focused: string[]
   focusedBots: { botName: string; sessionId: string }[]
@@ -48,6 +80,10 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
     async readLatestReply(id) {
       const hit = sessionsRef.list.find((s) => s.id === id)
       return { ok: true, text: hit?.lastAssistantMessage || '' }
+    },
+    async listNeedsYouItems() {
+      if (itemsRef.throwError) throw new Error(itemsRef.throwError)
+      return { items: [...itemsRef.items], errors: [...itemsRef.errors] }
     }
   }
 }
@@ -209,6 +245,110 @@ test('card.open routes bot sessions directly through native focusBotChat without
   assert.equal(res.message, undefined)
   assert.deepEqual(cli.focusedBots, [{ botName: '总控助手', sessionId: 'bot-101' }])
   assert.deepEqual(cli.focusedTabs, [])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('bot needs_you items force review, expose decision detail, block complete, and clear when the item is answered', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'bot-chat-1',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'done',
+        worktreeId: 'wt-bot',
+        workspace: '财务报表审计的负责人',
+        repo: '',
+        paneKey: 'p-bot',
+        title: '财务报表审计的负责人',
+        botName: '财务报表审计的负责人',
+        lastAssistantMessage: '等待业主决策。',
+        updatedAt: 4000
+      }
+    ]
+  }
+  const itemsRef: NeedsYouItemsRef = { items: [makeBotDecisionItem()], errors: [] }
+  workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef, itemsRef))
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.counts.review, 1)
+  assert.equal(snap.cards[0].bucket, 'review')
+  assert.equal(snap.cards[0].needsDecision, true)
+  assert.equal(snap.cards[0].decisionItems?.[0].number, 19)
+
+  const completeRes = await worker.request('card.complete', { id: 'bot-chat-1' })
+  assert.equal(completeRes.ok, false)
+  assert.ok(completeRes.message?.includes('拍板'))
+
+  const detailRes = await worker.request('card.detail', { id: 'bot-chat-1' })
+  assert.equal(detailRes.ok, true)
+  assert.ok(detailRes.text.includes('现金流量表差 2,967,879.58 已无出口'))
+  assert.ok(detailRes.text.includes('下一轮怎么走？'))
+  assert.ok(detailRes.text.includes('继续追：下一轮换法从序时账重构经营现金流'))
+  assert.ok(detailRes.text.includes('推荐'))
+
+  // Item answered -> session working again; decision flags must disappear.
+  itemsRef.items = []
+  sessionsRef.list = [
+    { ...sessionsRef.list[0], rawState: 'working', updatedAt: 9000, lastAssistantMessage: '', prompt: '继续追' }
+  ]
+  const snap2 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap2.counts.working, 1)
+  assert.equal(snap2.cards[0].bucket, 'working')
+  assert.equal(snap2.cards[0].needsDecision, false)
+  assert.equal(snap2.cards[0].decisionItems, undefined)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('bot item fetch failure degrades gracefully without dropping existing review cards and recovers next refresh', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'bot-chat-1',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'done',
+        worktreeId: 'wt-bot',
+        workspace: '财务报表审计的负责人',
+        repo: '',
+        paneKey: 'p-bot',
+        title: '财务报表审计的负责人',
+        botName: '财务报表审计的负责人',
+        lastAssistantMessage: '等待业主决策。',
+        updatedAt: 4000
+      }
+    ]
+  }
+  const itemsRef: NeedsYouItemsRef = { items: [makeBotDecisionItem()], errors: [] }
+  workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef, itemsRef))
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const initial = await worker.request('board.get', { refresh: true })
+  assert.equal(initial.cards[0].bucket, 'review')
+  assert.equal(initial.error, null)
+
+  itemsRef.errors = ['某个 Bot 读取失败']
+  const partial = await worker.request('board.get', { refresh: true })
+  assert.ok(partial.error?.includes('某个 Bot 读取失败'))
+  assert.equal(partial.cards[0].needsDecision, true)
+
+  itemsRef.errors = []
+  itemsRef.throwError = 'orca bot unavailable'
+  const degraded = await worker.request('board.get', { refresh: true })
+  assert.ok(degraded.error?.includes('Bot'))
+  assert.equal(degraded.cards[0].bucket, 'review')
+  assert.equal(degraded.cards[0].needsDecision, false)
+
+  itemsRef.throwError = undefined
+  const recovered = await worker.request('board.get', { refresh: true })
+  assert.equal(recovered.error, null)
+  assert.equal(recovered.cards[0].needsDecision, true)
+  assert.equal(recovered.cards[0].decisionItems?.[0].number, 19)
+
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

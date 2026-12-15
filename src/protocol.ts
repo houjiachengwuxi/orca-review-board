@@ -3,6 +3,32 @@ export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
 export type ReviewBucket = 'review' | 'working' | 'done'
 export type WorkspaceScopeSetting = 'all' | 'focused'
 
+export interface BotDecisionOption {
+  label: string
+  detail?: string
+  recommended?: boolean
+}
+
+export interface BotDecisionQuestion {
+  prompt: string
+  options: BotDecisionOption[]
+  multi?: boolean
+}
+
+/** Normalized Orca Bot item with status `needs_you` (owner decision / answer required). */
+export interface BotDecisionItem {
+  uid: string
+  botName: string
+  number: number
+  title: string
+  description?: string
+  context?: string
+  questions: BotDecisionQuestion[]
+  chatId: string
+  chatTitle?: string
+  updatedAt: number
+}
+
 export interface LiveSession {
   id: string
   kind: 'chat' | 'terminal'
@@ -49,6 +75,8 @@ export interface LiveSession {
   lastIncomingDelegationAt?: number
   /** Display name of the live Bot or upstream coordinator reviewing this session's delegated turn. */
   delegatedReviewerName?: string
+  /** Active Bot item(s) with status `needs_you` attached to this session's chat. */
+  needsYouItems?: BotDecisionItem[]
 }
 
 export interface ReviewCard {
@@ -58,6 +86,7 @@ export interface ReviewCard {
   rawState: RawAgentState
   bucket: ReviewBucket
   needsDecision: boolean
+  decisionItems?: BotDecisionItem[]
   activeChildCount: number
   waitingForChildren: boolean
   delegatedReviewerName?: string

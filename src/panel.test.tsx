@@ -145,3 +145,52 @@ test('filters cards by workspace selection and shows Completed only when enabled
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
 })
+
+test('renders bot needs_you decision summary and options even when showLastReply is disabled', async () => {
+  const snap = sampleSnapshot(false)
+  snap.settings.showLastReply = false
+  snap.cards = [
+    {
+      ...snap.cards[0],
+      rawState: 'done',
+      needsDecision: true,
+      title: '财务报表审计的负责人',
+      decisionItems: [
+        {
+          uid: 'bi-1',
+          botName: '财务报表审计的负责人',
+          number: 19,
+          title: '现金流量表差 2,967,879.58 已无出口',
+          context: '现金流量表 TD-0105 一程收尾：剩 2,967,879.58 无出口。',
+          questions: [
+            {
+              prompt: '下一轮怎么走？',
+              options: [
+                { label: '继续追：下一轮换法从序时账重构经营现金流', recommended: true },
+                { label: '先停：按未解记录，转做别的底稿' }
+              ]
+            }
+          ],
+          chatId: 'c-review',
+          chatTitle: 'Took over 江苏昇迪凡科技术有限公司2025年审',
+          updatedAt: 1796400000000
+        }
+      ]
+    }
+  ]
+  snap.counts = { review: 1, working: 0, done: 0 }
+  const host = mockHost({ requests: { 'board.get': () => snap } })
+
+  panel = await mount(panelModule, { host })
+
+  assert.ok(panel.find({ text: /需你拍板/ }))
+  assert.ok(panel.find({ text: /Bot「财务报表审计的负责人」事项 #19/ }))
+  assert.ok(panel.find({ text: /现金流量表差 2,967,879\.58 已无出口/ }))
+  assert.ok(panel.find({ text: /下一轮怎么走？/ }))
+  assert.ok(panel.find({ text: /继续追：下一轮换法从序时账重构经营现金流/ }))
+  assert.ok(panel.find({ text: /推荐/ }))
+  assert.ok(panel.find({ role: 'button', text: /去处理/ }))
+  assert.equal(panel.find({ role: 'button', text: /确认完成/ }), null)
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})

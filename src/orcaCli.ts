@@ -4,14 +4,26 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import type { LiveSession, RawAgentState } from './protocol'
+import type {
+  BotDecisionItem,
+  BotDecisionOption,
+  BotDecisionQuestion,
+  LiveSession,
+  RawAgentState
+} from './protocol'
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
 }
 
+interface NeedsYouItemsResult {
+  items: BotDecisionItem[]
+  errors: string[]
+}
+
 export interface OrcaCliAdapter {
   listSessions(): Promise<LiveSession[]>
+  listNeedsYouItems(): Promise<NeedsYouItemsResult>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
   focusNativeChatTab(
@@ -93,6 +105,109 @@ function runOrcaJson(
 function normalizeState(raw: unknown): RawAgentState {
   if (raw === 'working' || raw === 'blocked' || raw === 'waiting' || raw === 'done') return raw
   return 'done'
+}
+
+function trimmedText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  return text ? text : undefined
+}
+
+function normalizeBotDecisionOption(
+  raw: unknown,
+  index: number,
+  recommendedIndex?: number
+): BotDecisionOption | null {
+  if (typeof raw === 'string') {
+    const label = raw.trim()
+    if (!label) return null
+    return { label, ...(recommendedIndex === index ? { recommended: true } : {}) }
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const label = trimmedText(obj.label) || trimmedText(obj.text) || trimmedText(obj.title)
+  if (!label) return null
+  const detail = trimmedText(obj.detail) || trimmedText(obj.description) || trimmedText(obj.hint)
+  const recommended = obj.recommended === true || recommendedIndex === index
+  return {
+    label,
+    ...(detail ? { detail } : {}),
+    ...(recommended ? { recommended: true } : {})
+  }
+}
+
+function normalizeBotDecisionQuestion(raw: unknown, index: number): BotDecisionQuestion | null {
+  if (typeof raw === 'string') {
+    const prompt = raw.trim()
+    return prompt ? { prompt, options: [] } : null
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const prompt =
+    trimmedText(obj.prompt) || trimmedText(obj.question) || trimmedText(obj.title) || trimmedText(obj.text)
+  if (!prompt) return null
+  const recommendedIndex =
+    typeof obj.recommended === 'number' && Number.isInteger(obj.recommended) ? obj.recommended : undefined
+  const rawOptions = Array.isArray(obj.options) ? obj.options : []
+  const options = rawOptions
+    .map((option, optionIndex) => normalizeBotDecisionOption(option, optionIndex, recommendedIndex))
+    .filter((option): option is BotDecisionOption => option !== null)
+  const multi = obj.multi === true || obj.multiSelect === true
+  return { prompt, options, ...(multi ? { multi: true } : {}) }
+}
+
+/** Normalizes a raw `orca bot item list --json` row into the panel/state decision summary shape. */
+export function normalizeNeedsYouItem(raw: unknown, fallbackBotName: string): BotDecisionItem | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const status = trimmedText(obj.status)?.toLowerCase()
+  if (status && status !== 'needs_you' && status !== 'needs-you') return null
+  const botName = trimmedText(obj.botName) || fallbackBotName.trim()
+  const title = trimmedText(obj.title)
+  if (!title) return null
+
+  const rawQuestion = obj.question ?? obj.ask
+  let context: string | undefined
+  let questions: BotDecisionQuestion[] = []
+  if (typeof rawQuestion === 'string') {
+    const prompt = rawQuestion.trim()
+    if (prompt) questions = [{ prompt, options: [] }]
+  } else if (Array.isArray(rawQuestion)) {
+    questions = rawQuestion
+      .map((question, index) => normalizeBotDecisionQuestion(question, index))
+      .filter((question): question is BotDecisionQuestion => question !== null)
+  } else if (rawQuestion && typeof rawQuestion === 'object') {
+    const qObj = rawQuestion as Record<string, unknown>
+    context = trimmedText(qObj.context) || trimmedText(obj.context)
+    const rawQuestions = Array.isArray(qObj.questions) ? qObj.questions : []
+    questions = rawQuestions
+      .map((question, index) => normalizeBotDecisionQuestion(question, index))
+      .filter((question): question is BotDecisionQuestion => question !== null)
+    if (questions.length === 0) {
+      const single = normalizeBotDecisionQuestion(qObj, 0)
+      if (single) questions = [single]
+    }
+  }
+
+  const description = trimmedText(obj.description)
+  const rawChat = obj.chat && typeof obj.chat === 'object' ? (obj.chat as Record<string, unknown>) : undefined
+  const chatId = trimmedText(rawChat?.id) || ''
+  const chatTitle = trimmedText(rawChat?.title)
+  const number = typeof obj.number === 'number' && Number.isFinite(obj.number) ? obj.number : 0
+  const updatedAt = typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0
+  const uid = trimmedText(obj.uid) || `${botName}#${number}`
+  return {
+    uid,
+    botName,
+    number,
+    title,
+    ...(description ? { description } : {}),
+    ...(context ? { context } : {}),
+    questions,
+    chatId,
+    ...(chatTitle ? { chatTitle } : {}),
+    updatedAt
+  }
 }
 
 export function bareSessionId(id: string | null | undefined): string {
@@ -1164,6 +1279,62 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
   }
 
   return {
+    async listNeedsYouItems(): Promise<NeedsYouItemsResult> {
+      const botsRes = await runOrcaJson(['bot', 'list', '--json'])
+      if (!botsRes.ok) {
+        if ((botsRes.error || '').toLowerCase().includes('unknown command')) return { items: [], errors: [] }
+        throw new Error(botsRes.error || '读取 Bot 列表失败')
+      }
+      const rawBots = ((botsRes.result as { bots?: { name?: string | null }[] } | null)?.bots ?? [])
+      const botNames: string[] = []
+      const seen = new Set<string>()
+      for (const bot of rawBots) {
+        const name = typeof bot?.name === 'string' ? bot.name.trim() : ''
+        if (!name || seen.has(name.toLowerCase())) continue
+        seen.add(name.toLowerCase())
+        botNames.push(name)
+      }
+      if (botNames.length === 0) return { items: [], errors: [] }
+
+      const perBot = await Promise.all(
+        botNames.map(async (botName) => {
+          const res = await runOrcaJson([
+            'bot',
+            'item',
+            'list',
+            '--bot',
+            botName,
+            '--status',
+            'needs-you',
+            '--limit',
+            '100',
+            '--json'
+          ])
+          if (!res.ok) {
+            if ((res.error || '').toLowerCase().includes('unknown command')) {
+              return { items: [] as BotDecisionItem[], error: null }
+            }
+            return { items: [] as BotDecisionItem[], error: `${botName}: ${res.error || '读取失败'}` }
+          }
+          const rawItems = ((res.result as { items?: unknown[] } | null)?.items ?? [])
+          const items: BotDecisionItem[] = []
+          for (const raw of rawItems) {
+            const item = normalizeNeedsYouItem(raw, botName)
+            if (item) items.push(item)
+          }
+          return { items, error: null }
+        })
+      )
+
+      const items: BotDecisionItem[] = []
+      const errors: string[] = []
+      for (const result of perBot) {
+        items.push(...result.items)
+        if (result.error) errors.push(result.error)
+      }
+      return { items, errors }
+    },
+
     async listSessions(): Promise<LiveSession[]> {
       const [listRes, psRes, inboxResInitial, workersRes, runsRes] = await Promise.all([
         runOrcaJson(['agent', 'list', '--json']),

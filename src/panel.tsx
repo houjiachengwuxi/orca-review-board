@@ -58,12 +58,18 @@ function setBusy(id: string, flag: boolean): void {
 function agentLabel(agent: string): string {
   const map: Record<string, string> = {
     antigravity: 'Antigravity',
+    bot: 'Bot',
     codex: 'Codex',
     claude: 'Claude',
     opencode: 'OpenCode',
     cursor: 'Cursor'
   }
   return map[agent.toLowerCase()] || agent
+}
+
+function compactLine(text: string, maxLen = 200): string {
+  const cleaned = (text || '').replace(/\s+/g, ' ').trim()
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen).trimEnd()}...` : cleaned
 }
 
 function syncScopeSetting(snap: BoardSnapshot): void {
@@ -271,6 +277,40 @@ function ReviewCardView({
           </Text>
         ) : null}
       </Row>
+
+      {card.decisionItems && card.decisionItems.length > 0 ? (
+        <Box direction="column" gap="xs" padding="xs" background="muted" radius="sm">
+          {card.decisionItems.map((item) => (
+            <Box key={item.uid} direction="column" gap="xs">
+              <Text size="xs" weight="semibold">
+                {`Bot「${item.botName}」事项 #${item.number}：${item.title}`}
+              </Text>
+              {item.context || item.description ? (
+                <Text size="xs" muted>
+                  {compactLine(item.context || item.description || '')}
+                </Text>
+              ) : null}
+              {item.questions.map((question, questionIndex) => (
+                <Box key={`${item.uid}-q-${questionIndex}`} direction="column" gap="xs">
+                  <Text size="xs" weight="medium">
+                    {question.prompt}
+                  </Text>
+                  {question.options.length > 0 ? (
+                    <Text size="xs" muted>
+                      {question.options
+                        .map(
+                          (option, optionIndex) =>
+                            `${String.fromCharCode(65 + optionIndex)}. ${option.label}${option.recommended ? '（推荐）' : ''}`
+                        )
+                        .join('  ·  ')}
+                    </Text>
+                  ) : null}
+                </Box>
+              ))}
+            </Box>
+          ))}
+        </Box>
+      ) : null}
 
       {showLastReply && (isExpanded || card.replyPreview) ? (
         isExpanded ? (
